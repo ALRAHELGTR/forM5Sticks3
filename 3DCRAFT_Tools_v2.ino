@@ -1,276 +1,321 @@
-
 /*
-  3DCRAFT Pocket  v3.1   |  M5StickS3 (ESP32-S3-N8R8)
+  3DCRAFT Pocket  v4.0  (Trainable)   |  M5StickS3 (ESP32-S3-N8R8)
   Library: M5Unified
-  Animated pocket robot + phone web control panel.
-  Live mic listen, sensors, speaker, themes, custom name.
+  A trainable pocket robot: rules engine  WHEN <trigger> -> DO <action>.
+  Train hand gestures on the IMU. Configure from the Wi-Fi web panel.
+  Settings are saved in flash (survive power off).
   Buttons:  A = next theme    B(hold) = restart
 */
 
 #include <M5Unified.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Preferences.h>
 
-// ===== Wi-Fi mode =====
-#define USE_AP      true
-#define AP_SSID     "3DCRAFT-Pocket"
-#define AP_PASS     "12345678"
-#define STA_SSID    "YOUR_WIFI"
-#define STA_PASS    "YOUR_PASS"
-
-#define SAMPLE_RATE    16000
-#define LISTEN_SECS    1
-#define LISTEN_SAMPLES (SAMPLE_RATE * LISTEN_SECS)
-#define METER_SAMPLES  1600
+#define USE_AP   true
+#define AP_SSID  "3DCRAFT-Pocket"
+#define AP_PASS  "12345678"
+#define STA_SSID "YOUR_WIFI"
+#define STA_PASS "YOUR_PASS"
 
 WebServer server(80);
 M5Canvas canvas(&M5.Display);
-int16_t* recBuf = nullptr;
-int16_t  meterBuf[METER_SAMPLES];
+Preferences prefs;
 
 int W, H;
-bool screenOn = true;
-unsigned long lastSense = 0, lastFrame = 0, nextBlink = 0, blinkEnd = 0;
+String ipStr = "";
+String devName = "POCKET";
 
+// ---- triggers & actions ----
+enum Trig { T_G1, T_G2, T_G3, T_CLAP, T_SHAKE, T_TILTL, T_TILTR, N_TRIG };
+enum Act  { A_NONE, A_BEEP, A_HAPPY, A_ALERT, A_SLEEP, A_MSG, N_ACT };
+int    rule[N_TRIG]  = { A_HAPPY, A_BEEP, A_ALERT, A_BEEP, A_ALERT, A_NONE, A_NONE };
+String msgText[N_TRIG];
+unsigned long lastFire[N_TRIG] = {0};
+
+// ---- gestures ----
+#define GN   3
+#define GLEN 24          // frames per gesture (~1s @ 40ms)
+float gTempl[GN][GLEN * 6];
+bool  gTrained[GN] = { false, false, false };
+int   sens = 5;          // 1..10 (higher = easier match)
+
+// ---- live sensors ----
 float axv = 0, ayv = 0, azv = 1, gxv = 0, gyv = 0, gzv = 0;
 int   soundLvl = 0;
 bool  motion = false;
 float lastMag = 1.0;
-String ipStr = "";
-String devName = "POCKET";
 
-// themes: accent colors
+// ---- capture state machine ----
+enum Cap { CAP_NONE, CAP_TRAIN, CAP_RECOG };
+int  capMode = CAP_NONE, capG = -1, capIdx = 0;
+float capBuf[GLEN * 6];
+unsigned long lastCapTick = 0, recogCooldown = 0;
+
+// ---- expression ----
+enum Expr { E_IDLE, E_HAPPY, E_ALERT, E_SLEEP };
+int  expr = E_IDLE;
+unsigned long exprUntil = 0, nextBlink = 0, blinkEnd = 0;
+String screenMsg = "";
+unsigned long msgUntil = 0;
+
 uint16_t themes[] = { 0x07FF, 0xFD20, 0x2FEC, 0xFB56, 0xBD9F };
 const int THEME_N = 5;
 int themeIdx = 0;
 
-#define C_BG    0x0000
+#define C_BG 0x0000
 #define C_PANEL 0x10A2
-#define C_TEXT  0xFFFF
-#define C_DIM   0x8410
+#define C_TEXT 0xFFFF
+#define C_DIM 0x8410
+
+const char* actName[] = { "(none)", "Beep", "Happy", "Alert", "Sleep", "Message" };
 
 // ---------- audio ----------
+int16_t meterBuf[1600];
 void micOn() { if (!M5.Mic.isEnabled()) { M5.Speaker.end(); M5.Mic.begin(); } }
-
 int sampleSound() {
   micOn();
-  if (!M5.Mic.record(meterBuf, METER_SAMPLES, SAMPLE_RATE)) return soundLvl;
+  if (!M5.Mic.record(meterBuf, 1600, 16000)) return soundLvl;
   while (M5.Mic.isRecording()) delay(1);
-  long sum = 0;
-  for (int i = 0; i < METER_SAMPLES; i++) { int v = meterBuf[i]; if (v < 0) v = -v; sum += v; }
-  int lvl = (sum / METER_SAMPLES) / 60; if (lvl > 100) lvl = 100;
-  return lvl;
+  long s = 0; for (int i = 0; i < 1600; i++) { int v = meterBuf[i]; if (v < 0) v = -v; s += v; }
+  int l = (s / 1600) / 60; return l > 100 ? 100 : l;
 }
-void doBeep(int f) {
+void beepN(int n) {
   M5.Mic.end(); M5.Speaker.begin();
-  M5.Speaker.tone(f, 300); delay(350);
+  for (int i = 0; i < n; i++) { M5.Speaker.tone(4000, 120); delay(170); }
   M5.Speaker.end(); micOn();
 }
 
-// ---------- animated face ----------
-void drawFace(int cx, int cy, uint16_t accent, int snd, bool blink) {
-  // antenna
-  int ballR = 4 + snd / 25;
-  canvas.drawLine(cx, cy - 40, cx, cy - 52, C_DIM);
-  canvas.fillCircle(cx, cy - 54, ballR, accent);
-  // head
-  canvas.fillRoundRect(cx - 36, cy - 36, 72, 66, 16, C_PANEL);
-  canvas.drawRoundRect(cx - 36, cy - 36, 72, 66, 16, accent);
-  canvas.drawRoundRect(cx - 35, cy - 35, 70, 64, 15, accent);
-  // eyes (follow tilt)
-  int ex = constrain((int)(ayv * 6), -4, 4);
-  int ey = constrain((int)(axv * 6), -4, 4);
-  for (int s = -1; s <= 1; s += 2) {
-    int eyeX = cx + s * 15;
-    int eyeY = cy - 6;
-    canvas.fillRoundRect(eyeX - 9, eyeY - 10, 18, 20, 6, 0xFFFF);
-    if (blink) {
-      canvas.fillRoundRect(eyeX - 9, eyeY - 10, 18, 20, 6, C_PANEL);
-      canvas.drawFastHLine(eyeX - 7, eyeY, 14, accent);
-    } else {
-      canvas.fillCircle(eyeX + ex, eyeY + ey, 5, 0x0000);
-      canvas.fillCircle(eyeX + ex - 1, eyeY + ey - 2, 2, 0xFFFF);
-    }
+// ---------- persistence ----------
+void saveAll() {
+  prefs.putBytes("rule", rule, sizeof(rule));
+  prefs.putInt("sens", sens);
+  prefs.putInt("theme", themeIdx);
+  prefs.putString("name", devName);
+  prefs.putBytes("gt", gTrained, sizeof(gTrained));
+  for (int g = 0; g < GN; g++) prefs.putBytes(("g" + String(g)).c_str(), gTempl[g], sizeof(gTempl[g]));
+  for (int t = 0; t < N_TRIG; t++) prefs.putString(("m" + String(t)).c_str(), msgText[t]);
+}
+void loadAll() {
+  if (prefs.getBytesLength("rule") == sizeof(rule)) prefs.getBytes("rule", rule, sizeof(rule));
+  sens = prefs.getInt("sens", 5);
+  themeIdx = prefs.getInt("theme", 0);
+  devName = prefs.getString("name", "POCKET");
+  if (prefs.getBytesLength("gt") == sizeof(gTrained)) prefs.getBytes("gt", gTrained, sizeof(gTrained));
+  for (int g = 0; g < GN; g++)
+    if (prefs.getBytesLength(("g" + String(g)).c_str()) == (int)sizeof(gTempl[g]))
+      prefs.getBytes(("g" + String(g)).c_str(), gTempl[g], sizeof(gTempl[g]));
+  for (int t = 0; t < N_TRIG; t++) msgText[t] = prefs.getString(("m" + String(t)).c_str(), "");
+}
+
+// ---------- actions ----------
+void doAction(int a, int t) {
+  switch (a) {
+    case A_BEEP:  beepN(2); break;
+    case A_HAPPY: expr = E_HAPPY; exprUntil = millis() + 1500; beepN(1); break;
+    case A_ALERT: expr = E_ALERT; exprUntil = millis() + 1500; beepN(3); break;
+    case A_SLEEP: expr = E_SLEEP; exprUntil = millis() + 2500; break;
+    case A_MSG:   screenMsg = msgText[t].length() ? msgText[t] : "Hello"; msgUntil = millis() + 2500; break;
+    default: break;
   }
-  // cheeks
-  canvas.fillCircle(cx - 24, cy + 12, 3, accent);
-  canvas.fillCircle(cx + 24, cy + 12, 3, accent);
-  // mouth reacts to sound
-  int mh = 3 + snd / 12;
-  canvas.fillRoundRect(cx - 10, cy + 14, 20, mh, 3, accent);
-  // sparkles
-  canvas.drawLine(cx - 52, cy - 20, cx - 46, cy - 20, accent);
-  canvas.drawLine(cx - 49, cy - 23, cx - 49, cy - 17, accent);
-  canvas.drawLine(cx + 46, cy - 28, cx + 52, cy - 28, accent);
-  canvas.drawLine(cx + 49, cy - 31, cx + 49, cy - 25, accent);
+}
+void fireTrigger(int t) {
+  unsigned long now = millis();
+  if (now - lastFire[t] < 1200) return;      // cooldown
+  lastFire[t] = now;
+  if (rule[t] != A_NONE) doAction(rule[t], t);
+}
+
+// ---------- gesture match ----------
+float gestDist(int g) {
+  float s = 0;
+  for (int i = 0; i < GLEN * 6; i++) { float d = capBuf[i] - gTempl[g][i]; s += d * d; }
+  return s;
+}
+void finishCapture() {
+  if (capMode == CAP_TRAIN) {
+    for (int i = 0; i < GLEN * 6; i++) gTempl[capG][i] = capBuf[i];
+    gTrained[capG] = true;
+    saveAll();
+    screenMsg = "Gesture " + String(capG + 1) + " saved"; msgUntil = millis() + 1800;
+    expr = E_HAPPY; exprUntil = millis() + 1500;
+  } else if (capMode == CAP_RECOG) {
+    int best = -1; float bd = 1e18;
+    for (int g = 0; g < GN; g++) if (gTrained[g]) { float d = gestDist(g); if (d < bd) { bd = d; best = g; } }
+    float thr = 60.0 + sens * 40.0;          // sensitivity -> threshold
+    if (best >= 0 && bd < thr) fireTrigger((Trig)best);
+    recogCooldown = millis() + 900;
+  }
+  capMode = CAP_NONE; capG = -1; capIdx = 0;
+}
+void capTick() {                              // one frame into capBuf
+  int b = capIdx * 6;
+  capBuf[b + 0] = axv; capBuf[b + 1] = ayv; capBuf[b + 2] = azv;
+  capBuf[b + 3] = gxv / 100.0; capBuf[b + 4] = gyv / 100.0; capBuf[b + 5] = gzv / 100.0;
+  capIdx++;
+  if (capIdx >= GLEN) finishCapture();
+}
+
+// ---------- face ----------
+void drawFace(int cx, int cy, uint16_t ac) {
+  unsigned long now = millis();
+  if (now > nextBlink) { blinkEnd = now + 130; nextBlink = now + 2600 + (now % 1800); }
+  bool blink = now < blinkEnd && expr == E_IDLE;
+  canvas.fillRoundRect(cx - 36, cy - 32, 72, 60, 16, C_PANEL);
+  canvas.drawRoundRect(cx - 36, cy - 32, 72, 60, 16, ac);
+  int ex = constrain((int)(ayv * 6), -4, 4);
+  for (int s = -1; s <= 1; s += 2) {
+    int eyeX = cx + s * 15, eyeY = cy - 4;
+    if (expr == E_SLEEP || blink) { canvas.drawFastHLine(eyeX - 7, eyeY, 14, ac); }
+    else if (expr == E_HAPPY)     { canvas.drawLine(eyeX - 7, eyeY + 3, eyeX, eyeY - 4, ac); canvas.drawLine(eyeX, eyeY - 4, eyeX + 7, eyeY + 3, ac); }
+    else if (expr == E_ALERT)     { canvas.drawCircle(eyeX, eyeY, 8, 0xFFFF); canvas.fillCircle(eyeX + ex, eyeY, 3, 0xFFFF); }
+    else { canvas.fillRoundRect(eyeX - 8, eyeY - 9, 16, 18, 6, 0xFFFF); canvas.fillCircle(eyeX + ex, eyeY, 4, 0); }
+  }
+  // mouth
+  if (expr == E_HAPPY)      { canvas.drawLine(cx - 10, cy + 14, cx, cy + 20, ac); canvas.drawLine(cx, cy + 20, cx + 10, cy + 14, ac); }
+  else if (expr == E_ALERT) { canvas.fillCircle(cx, cy + 16, 5, ac); }
+  else if (expr == E_SLEEP) { canvas.setTextColor(ac); canvas.setCursor(cx + 20, cy - 24); canvas.print("z"); }
+  else { int mh = 3 + soundLvl / 14; canvas.fillRoundRect(cx - 9, cy + 13, 18, mh, 3, ac); }
 }
 
 void renderFrame() {
-  uint16_t accent = themes[themeIdx];
-  unsigned long now = millis();
-  // blink scheduling
-  if (now > nextBlink) { blinkEnd = now + 130; nextBlink = now + 2500 + (now % 2000); }
-  bool blink = now < blinkEnd;
-  int bob = (int)(sinf(now / 450.0) * 4);
-
+  uint16_t ac = themes[themeIdx];
+  if (expr != E_IDLE && millis() > exprUntil) expr = E_IDLE;
   canvas.fillScreen(C_BG);
-  // top status bar
   canvas.fillRect(0, 0, W, 16, 0x0841);
   canvas.setTextSize(1);
-  canvas.setTextColor(accent); canvas.setCursor(3, 4); canvas.print(USE_AP ? "AP" : "WiFi");
-  canvas.setTextColor(C_TEXT); canvas.setCursor(W - 30, 4);
-  canvas.printf("%d%%", M5.Power.getBatteryLevel());
-  canvas.fillCircle(W / 2, 8, 3, accent);
+  canvas.setTextColor(ac); canvas.setCursor(3, 4); canvas.print(USE_AP ? "AP" : "WiFi");
+  canvas.setTextColor(C_TEXT); canvas.setCursor(W - 30, 4); canvas.printf("%d%%", M5.Power.getBatteryLevel());
 
-  // mascot
-  drawFace(W / 2, 96 + bob, accent, soundLvl, blink);
+  if (capMode == CAP_TRAIN) {
+    canvas.setTextColor(0xF800); canvas.setTextSize(2);
+    canvas.setCursor(10, 70); canvas.print("REC G"); canvas.print(capG + 1);
+    canvas.setTextSize(1); canvas.setTextColor(C_DIM); canvas.setCursor(10, 100); canvas.print("move device now");
+    canvas.pushSprite(0, 0); return;
+  }
 
-  // name
-  canvas.setTextColor(accent); canvas.setTextSize(2);
-  int nw = devName.length() * 12;
-  canvas.setCursor((W - nw) / 2, 150); canvas.print(devName);
+  drawFace(W / 2, 70, ac);
 
-  // sound bar
+  if (millis() < msgUntil) {
+    canvas.setTextColor(ac); canvas.setTextSize(1);
+    int mw = screenMsg.length() * 6; canvas.setCursor((W - mw) / 2, 120); canvas.print(screenMsg);
+  } else {
+    canvas.setTextColor(ac); canvas.setTextSize(2);
+    int nw = devName.length() * 12; canvas.setCursor((W - nw) / 2, 116); canvas.print(devName);
+  }
+
   canvas.setTextColor(C_DIM); canvas.setTextSize(1);
-  canvas.setCursor(6, 178); canvas.print("SND");
-  canvas.drawRect(34, 178, W - 40, 8, C_DIM);
-  canvas.fillRect(34, 178, (W - 40) * soundLvl / 100, 8, accent);
-  // motion
-  canvas.setCursor(6, 194); canvas.print("MOT");
-  canvas.fillCircle(44, 198, 5, motion ? 0xF800 : 0x2104);
+  canvas.setCursor(6, 150); canvas.print("SND");
+  canvas.drawRect(34, 150, W - 40, 8, C_DIM);
+  canvas.fillRect(34, 150, (W - 40) * soundLvl / 100, 8, ac);
+  canvas.setCursor(6, 166); canvas.print("Trained:");
+  for (int g = 0; g < GN; g++) canvas.fillCircle(60 + g * 14, 170, 4, gTrained[g] ? 0x2FEC : 0x2104);
+  canvas.setCursor(6, 190); canvas.print("MOT");
+  canvas.fillCircle(44, 194, 5, motion ? 0xF800 : 0x2104);
 
-  // hint + ip
   canvas.setTextColor(C_DIM);
   canvas.setCursor(6, H - 24); canvas.print(ipStr);
   canvas.setCursor(6, H - 12); canvas.print("A:theme  B:restart");
-
   canvas.pushSprite(0, 0);
 }
 
-// ---------- web page ----------
+// ---------- web ----------
 const char PAGE[] PROGMEM = R"HTML(
 <!doctype html><html lang="ar" dir="rtl"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>3DCRAFT Pocket</title>
+<title>Pocket Robot</title>
 <style>
  body{background:#0b0f14;color:#e8edf2;font-family:system-ui,Arial;margin:0;padding:16px}
  h1{color:#ffb020;font-size:20px;margin:0 0 4px}
  .sub{color:#8aa;font-size:12px;margin-bottom:14px}
  .card{background:#121a22;border:1px solid #1e2a35;border-radius:12px;padding:14px;margin-bottom:12px}
- .row{display:flex;justify-content:space-between;margin:6px 0;font-size:14px}
- .lbl{color:#9ab}
- .bar{height:10px;background:#1e2a35;border-radius:6px;overflow:hidden;margin-top:6px}
- .fill{height:100%;background:#2bd576;width:0%}
- button{background:#1b6ef3;color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:15px;width:100%;margin-top:8px}
- button.alt{background:#28323c}
- input{width:100%;padding:10px;border-radius:8px;border:1px solid #2a3a46;background:#0e151c;color:#fff;margin-top:6px;box-sizing:border-box}
- .themes{display:flex;gap:8px;margin-top:8px}
- .th{flex:1;height:34px;border-radius:8px;border:2px solid #333}
- .dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#333}
- .on{background:#ff4040}
- audio{width:100%;margin-top:8px}
+ .rule{display:flex;gap:8px;align-items:center;margin:6px 0}
+ .rule b{flex:1;font-size:13px;color:#cde}
+ select,input{padding:9px;border-radius:8px;border:1px solid #2a3a46;background:#0e151c;color:#fff}
+ select{flex:1}
+ button{background:#1b6ef3;color:#fff;border:0;border-radius:10px;padding:12px;font-size:15px;width:100%;margin-top:8px}
+ button.g{background:#7a3df0;margin-top:6px}
+ .trow{display:flex;gap:8px;align-items:center;margin:6px 0}
+ .trow b{flex:1}
+ .dot{width:12px;height:12px;border-radius:50%;display:inline-block;background:#333}
+ .on{background:#2eea66}
+ input[type=range]{width:100%}
 </style></head><body>
-<h1>3DCRAFT Pocket</h1>
-<div class="sub">لوحة التحكم — روبوتك بالجيب</div>
+<h1>🤖 Pocket Robot</h1>
+<div class="sub">درّب جهازك: لمن يصير شي ← ينفّذ تصرّف</div>
 
 <div class="card">
-  <b>الاستماع المباشر</b>
-  <div class="sub">صوت المكان يوصلك عبر الواي فاي</div>
-  <audio id="au" controls></audio>
-  <button id="btnL" onclick="toggleListen()">▶ ابدأ الاستماع</button>
+  <b>تدريب الحركات</b>
+  <div class="sub">اضغط درّب، وحرّك الجهاز بيدك بالحركة اللي تريدها (ثانية وحدة)</div>
+  <div id="gest"></div>
 </div>
 
 <div class="card">
-  <div class="row"><span class="lbl">مستوى الصوت</span><span id="sv">0%</span></div>
-  <div class="bar"><div class="fill" id="sf"></div></div>
-  <div class="row" style="margin-top:10px"><span class="lbl">حركة</span><span class="dot" id="md"></span></div>
+  <b>القواعد</b>
+  <div id="rules"></div>
+  <div class="trow"><b>حساسية التعرف</b><span id="sv"></span></div>
+  <input type="range" min="1" max="10" id="sens" oninput="document.getElementById('sv').textContent=this.value">
+  <button onclick="save()">💾 حفظ القواعد</button>
 </div>
 
 <div class="card">
-  <b>الحركة (IMU)</b>
-  <div class="row"><span class="lbl">Accel</span><span id="ac">-</span></div>
-  <div class="row"><span class="lbl">Gyro</span><span id="gy">-</span></div>
-</div>
-
-<div class="card">
-  <b>التخصيص</b>
   <input id="nm" placeholder="اسم الجهاز" maxlength="10">
-  <div class="themes">
-    <div class="th" style="background:#00ffff" onclick="setT(0)"></div>
-    <div class="th" style="background:#ff9500" onclick="setT(1)"></div>
-    <div class="th" style="background:#2eea66" onclick="setT(2)"></div>
-    <div class="th" style="background:#ff6ab0" onclick="setT(3)"></div>
-    <div class="th" style="background:#b06bff" onclick="setT(4)"></div>
-  </div>
   <button onclick="saveName()">حفظ الاسم</button>
-</div>
-
-<div class="card">
-  <div class="row"><span class="lbl">البطارية</span><span id="bat">-</span></div>
-  <button class="alt" onclick="beep()">🔊 تشغيل صفير</button>
+  <button class="g" onclick="fetch('/beep')">🔊 صفير تجريبي</button>
 </div>
 
 <script>
-let listening=false, au=document.getElementById('au');
-function toggleListen(){listening=!listening;
- document.getElementById('btnL').textContent=listening?'⏹ إيقاف':'▶ ابدأ الاستماع';
- if(listening)nextClip();}
-function nextClip(){if(listening){au.src='/listen.wav?x='+Date.now();au.play().catch(()=>{});}}
-au.onended=nextClip; au.onerror=()=>{if(listening)setTimeout(nextClip,600);};
-function beep(){fetch('/beep');}
-function setT(i){fetch('/set?theme='+i);}
-function saveName(){let n=document.getElementById('nm').value||'POCKET';fetch('/set?name='+encodeURIComponent(n));}
-async function tick(){try{let j=await(await fetch('/status')).json();
- document.getElementById('sv').textContent=j.snd+'%';
- document.getElementById('sf').style.width=j.snd+'%';
- document.getElementById('md').className='dot'+(j.mot?' on':'');
- document.getElementById('ac').textContent=j.ax+' / '+j.ay+' / '+j.az;
- document.getElementById('gy').textContent=j.gx+' / '+j.gy+' / '+j.gz;
- document.getElementById('bat').textContent=j.bat+'%';}catch(e){}}
-setInterval(tick,600); tick();
+const TR=["حركة 1","حركة 2","حركة 3","تصفيق/صوت","هز","ميل يسار","ميل يمين"];
+const AC=["(بدون)","صفير","فرحان","تنبيه","نوم","رسالة"];
+let st={};
+async function load(){st=await(await fetch('/status')).json();build();}
+function build(){
+ let g='';for(let i=0;i<3;i++){g+=`<div class="trow"><b>حركة ${i+1}</b><span class="dot ${st.gt[i]?'on':''}"></span><button class="g" style="width:auto;padding:8px 14px;margin:0" onclick="train(${i})">درّب</button></div>`;}
+ document.getElementById('gest').innerHTML=g;
+ let r='';for(let t=0;t<7;t++){let o=AC.map((a,i)=>`<option value="${i}" ${st.rule[t]==i?'selected':''}>${a}</option>`).join('');
+  r+=`<div class="rule"><b>${TR[t]}</b><select id="r${t}">${o}</select></div>`;
+  r+=`<input id="m${t}" placeholder="نص الرسالة (اختياري)" value="${st.msg[t]||''}" style="width:100%;box-sizing:border-box;margin-bottom:4px">`;}
+ document.getElementById('rules').innerHTML=r;
+ document.getElementById('sens').value=st.sens;document.getElementById('sv').textContent=st.sens;
+ document.getElementById('nm').value=st.name;
+}
+function train(i){fetch('/train?g='+i);alert('حرّك الجهاز بالحركة الآن (ثانية)');setTimeout(load,1800);}
+function save(){let q='sens='+document.getElementById('sens').value;
+ for(let t=0;t<7;t++){q+='&r'+t+'='+document.getElementById('r'+t).value+'&m'+t+'='+encodeURIComponent(document.getElementById('m'+t).value);}
+ fetch('/setrules?'+q).then(()=>alert('انحفظ ✔'));}
+function saveName(){fetch('/set?name='+encodeURIComponent(document.getElementById('nm').value||'POCKET'));}
+load();
 </script>
 </body></html>
 )HTML";
 
-// ---------- handlers ----------
 void handleRoot() { server.send_P(200, "text/html", PAGE); }
-
 void handleStatus() {
-  char buf[220];
-  snprintf(buf, sizeof(buf),
-    "{\"bat\":%d,\"snd\":%d,\"mot\":%s,\"ax\":\"%.2f\",\"ay\":\"%.2f\",\"az\":\"%.2f\",\"gx\":\"%.0f\",\"gy\":\"%.0f\",\"gz\":\"%.0f\"}",
-    M5.Power.getBatteryLevel(), soundLvl, motion ? "true" : "false",
-    axv, ayv, azv, gxv, gyv, gzv);
-  server.send(200, "application/json", buf);
+  String j = "{";
+  j += "\"name\":\"" + devName + "\",\"sens\":" + String(sens) + ",";
+  j += "\"rule\":[";  for (int t = 0; t < N_TRIG; t++) { j += String(rule[t]); if (t < N_TRIG - 1) j += ","; } j += "],";
+  j += "\"gt\":[";    for (int g = 0; g < GN; g++) { j += gTrained[g] ? "1" : "0"; if (g < GN - 1) j += ","; } j += "],";
+  j += "\"msg\":[";   for (int t = 0; t < N_TRIG; t++) { j += "\"" + msgText[t] + "\""; if (t < N_TRIG - 1) j += ","; } j += "]}";
+  server.send(200, "application/json", j);
 }
-void handleBeep() { doBeep(4000); server.send(200, "text/plain", "ok"); }
-void handleSet() {
-  if (server.hasArg("theme")) { int t = server.arg("theme").toInt(); if (t >= 0 && t < THEME_N) themeIdx = t; }
-  if (server.hasArg("name"))  { String n = server.arg("name"); n.trim(); if (n.length()) devName = n.substring(0, 10); }
+void handleBeep() { beepN(2); server.send(200, "text/plain", "ok"); }
+void handleTrain() {
+  int g = server.arg("g").toInt();
+  if (g >= 0 && g < GN) { capMode = CAP_TRAIN; capG = g; capIdx = 0; }
   server.send(200, "text/plain", "ok");
 }
-void handleListen() {
-  if (!recBuf) { server.send(500, "text/plain", "no buffer"); return; }
-  micOn();
-  if (!M5.Mic.record(recBuf, LISTEN_SAMPLES, SAMPLE_RATE)) { server.send(500, "text/plain", "mic err"); return; }
-  while (M5.Mic.isRecording()) delay(1);
-  uint32_t dataBytes = LISTEN_SAMPLES * 2, fileLen = 44 + dataBytes;
-  uint8_t h[44];
-  memcpy(h, "RIFF", 4);
-  uint32_t ck = fileLen - 8; h[4]=ck; h[5]=ck>>8; h[6]=ck>>16; h[7]=ck>>24;
-  memcpy(h + 8, "WAVEfmt ", 8);
-  h[16]=16; h[17]=0; h[18]=0; h[19]=0; h[20]=1; h[21]=0; h[22]=1; h[23]=0;
-  uint32_t sr = SAMPLE_RATE; h[24]=sr; h[25]=sr>>8; h[26]=sr>>16; h[27]=sr>>24;
-  uint32_t brate = SAMPLE_RATE * 2; h[28]=brate; h[29]=brate>>8; h[30]=brate>>16; h[31]=brate>>24;
-  h[32]=2; h[33]=0; h[34]=16; h[35]=0;
-  memcpy(h + 36, "data", 4);
-  h[40]=dataBytes; h[41]=dataBytes>>8; h[42]=dataBytes>>16; h[43]=dataBytes>>24;
-  WiFiClient client = server.client();
-  client.print("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: ");
-  client.print(fileLen);
-  client.print("\r\nConnection: close\r\n\r\n");
-  client.write(h, 44);
-  client.write((uint8_t*)recBuf, dataBytes);
+void handleSetRules() {
+  if (server.hasArg("sens")) sens = constrain(server.arg("sens").toInt(), 1, 10);
+  for (int t = 0; t < N_TRIG; t++) {
+    if (server.hasArg("r" + String(t))) rule[t] = constrain(server.arg("r" + String(t)).toInt(), 0, N_ACT - 1);
+    if (server.hasArg("m" + String(t))) msgText[t] = server.arg("m" + String(t)).substring(0, 20);
+  }
+  saveAll();
+  server.send(200, "text/plain", "ok");
+}
+void handleSet() {
+  if (server.hasArg("name")) { String n = server.arg("name"); n.trim(); if (n.length()) devName = n.substring(0, 10); saveAll(); }
+  server.send(200, "text/plain", "ok");
 }
 
 // ---------- setup / loop ----------
@@ -279,57 +324,74 @@ void setup() {
   M5.begin(cfg);
   M5.Display.setRotation(0);
   M5.Display.setBrightness(120);
-  W = M5.Display.width();
-  H = M5.Display.height();
-  canvas.setColorDepth(16);
-  canvas.createSprite(W, H);
+  W = M5.Display.width(); H = M5.Display.height();
+  canvas.setColorDepth(16); canvas.createSprite(W, H);
   M5.Imu.begin();
-  if (psramFound()) recBuf = (int16_t*) ps_malloc(LISTEN_SAMPLES * sizeof(int16_t));
+  prefs.begin("pocket", false);
+  loadAll();
 
-  if (USE_AP) {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASS);
-    ipStr = WiFi.softAPIP().toString();
-  } else {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(STA_SSID, STA_PASS);
+  if (USE_AP) { WiFi.mode(WIFI_AP); WiFi.softAP(AP_SSID, AP_PASS); ipStr = WiFi.softAPIP().toString(); }
+  else {
+    WiFi.mode(WIFI_STA); WiFi.begin(STA_SSID, STA_PASS);
     unsigned long dl = millis() + 12000;
     while (WiFi.status() != WL_CONNECTED && millis() < dl) delay(200);
     ipStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "no wifi";
   }
-
   server.on("/", handleRoot);
   server.on("/status", handleStatus);
-  server.on("/listen.wav", handleListen);
-  server.on("/beep", handleBeep);
+  server.on("/train", handleTrain);
+  server.on("/setrules", handleSetRules);
   server.on("/set", handleSet);
+  server.on("/beep", handleBeep);
   server.begin();
-
   micOn();
 }
+
+unsigned long lastSense = 0, lastFrame = 0;
 
 void loop() {
   M5.update();
   server.handleClient();
 
-  if (M5.BtnA.wasClicked()) themeIdx = (themeIdx + 1) % THEME_N;
+  if (M5.BtnA.wasClicked()) { themeIdx = (themeIdx + 1) % THEME_N; saveAll(); }
   if (M5.BtnB.pressedFor(800)) ESP.restart();
 
-  if (millis() - lastSense > 400) {
-    lastSense = millis();
+  // fast IMU tick 40ms (gesture capture + triggers)
+  if (millis() - lastCapTick > 40) {
+    lastCapTick = millis();
     M5.Imu.update();
     auto d = M5.Imu.getImuData();
     axv = d.accel.x; ayv = d.accel.y; azv = d.accel.z;
     gxv = d.gyro.x;  gyv = d.gyro.y;  gzv = d.gyro.z;
     float mag = sqrt(axv * axv + ayv * ayv + azv * azv);
-    motion = (fabs(mag - lastMag) > 0.15);
+    float dev = fabs(mag - lastMag);
+    motion = (dev > 0.12);
     lastMag = mag;
-    soundLvl = sampleSound();
+
+    if (capMode != CAP_NONE) {
+      capTick();
+    } else if (millis() > recogCooldown) {
+      // start gesture recognition on motion start, if any trained
+      bool anyG = gTrained[0] || gTrained[1] || gTrained[2];
+      if (anyG && dev > 0.35) { capMode = CAP_RECOG; capIdx = 0; }
+      else {
+        // non-gesture triggers
+        if (dev > 0.9) fireTrigger(T_SHAKE);
+        float roll = atan2(ayv, azv) * 57.3;
+        if (roll > 55)  fireTrigger(T_TILTR);
+        if (roll < -55) fireTrigger(T_TILTL);
+      }
+    }
   }
 
-  if (screenOn && millis() - lastFrame > 40) {   // ~25 fps
-    lastFrame = millis();
-    renderFrame();
+  // sound every ~350ms (+clap trigger)
+  if (millis() - lastSense > 350) {
+    lastSense = millis();
+    soundLvl = sampleSound();
+    if (soundLvl > 75) fireTrigger(T_CLAP);
   }
+
+  // render ~15fps
+  if (millis() - lastFrame > 65) { lastFrame = millis(); renderFrame(); }
   delay(2);
 }
