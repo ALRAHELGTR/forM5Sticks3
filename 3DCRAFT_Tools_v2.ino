@@ -1,25 +1,19 @@
 /*
-  3DCRAFT Tools  v2.0   |  M5StickS3 (ESP32-S3-N8R8)
-  Libraries: M5Unified , IRremoteESP8266
-  Pins (from device label): IR_TX G46 | KEY1 G11 | KEY2 G12
+  3DCRAFT Tools  v2.1   |  M5StickS3 (ESP32-S3-N8R8)
+  Library: M5Unified
   Controls:  A (front/KEY1)=Select/Action   B (side/KEY2)=Next/Back
 */
 
 #include <M5Unified.h>
 #include <WiFi.h>
-#include <IRremoteESP8266.h>
-#include <IRsend.h>
 
 // ====== EDIT THESE for Net Test ======
 #define WIFI_SSID  "YOUR_WIFI"
 #define WIFI_PASS  "YOUR_PASS"
 // =====================================
 
-#define IR_TX_PIN 46
-IRsend irsend(IR_TX_PIN);
-
 #define FW_NAME "3DCRAFT"
-#define FW_SUB  "Tools v2.0"
+#define FW_SUB  "Tools v2.1"
 
 #define C_BG 0x0000
 #define C_TITLE 0xFD20
@@ -30,14 +24,14 @@ IRsend irsend(IR_TX_PIN);
 #define C_WARN 0xFFE0
 #define C_BAD 0xF800
 
-enum AppState { S_MENU, S_WIFI, S_WATCH, S_NETTEST, S_IR, S_IMU, S_LEVEL, S_TIMER, S_REC, S_INFO };
+enum AppState { S_MENU, S_WIFI, S_WATCH, S_NETTEST, S_IMU, S_LEVEL, S_TIMER, S_REC, S_INFO };
 AppState state = S_MENU;
 
 const char* menuItems[] = {
-  "WiFi Scan", "Net Watch", "Net Test", "IR Remote",
+  "WiFi Scan", "Net Watch", "Net Test",
   "Motion IMU", "Level", "Timer", "Recorder", "Sys Info"
 };
-const int MENU_N = 9;
+const int MENU_N = 8;
 int menuSel = 0;
 
 #define REC_RATE 16000
@@ -51,10 +45,6 @@ unsigned long lastTick = 0;
 String watchSSID = "";
 int watchEnc = -1;
 bool watchSet = false;
-
-int irSel = 0;
-const char* irNames[] = { "TV Samsung", "TV LG", "TV Sony", "TV NEC" };
-const int IR_N = 4;
 
 int   tMin = 5;
 bool  tRun = false;
@@ -128,9 +118,9 @@ void drawMenu() {
   M5.Display.fillScreen(C_BG);
   header(FW_NAME);
   for (int i = 0; i < MENU_N; i++) {
-    int y = 22 + i * 21;
+    int y = 26 + i * 22;
     if (i == menuSel) {
-      M5.Display.fillRoundRect(4, y - 2, W - 8, 18, 4, 0x18E3);
+      M5.Display.fillRoundRect(4, y - 2, W - 8, 19, 4, 0x18E3);
       M5.Display.setTextColor(C_SEL, 0x18E3);
     } else {
       M5.Display.setTextColor(C_TEXT, C_BG);
@@ -273,35 +263,6 @@ void doNetTest() {
   M5.Display.setCursor(6, H - 12); M5.Display.print("A:retest B:back");
 }
 
-// ---------- IR Remote ----------
-void drawIR() {
-  M5.Display.fillScreen(C_BG); header("IR Remote");
-  M5.Display.setTextColor(C_TEXT, C_BG); M5.Display.setTextSize(1);
-  M5.Display.setCursor(6, 40); M5.Display.print("Device:");
-  M5.Display.setTextColor(C_SEL, C_BG); M5.Display.setTextSize(2);
-  M5.Display.setCursor(6, 58); M5.Display.print(irNames[irSel]);
-  M5.Display.setTextSize(1);
-  M5.Display.setTextColor(C_DIM, C_BG);
-  M5.Display.setCursor(6, 100); M5.Display.print("Point at TV, >30cm");
-  M5.Display.setCursor(6, H - 24); M5.Display.print("short B: next dev");
-  M5.Display.setCursor(6, H - 12); M5.Display.print("A:SEND  B(hold):back");
-}
-void irSend() {
-  M5.Display.fillRect(0, 118, W, 20, C_BG);
-  M5.Display.setTextColor(C_WARN, C_BG);
-  M5.Display.setCursor(6, 120); M5.Display.print("Sending...");
-  switch (irSel) {
-    case 0: irsend.sendSamsung(0xE0E040BF, 32); break;
-    case 1: irsend.sendNEC(0x20DF10EF, 32); break;
-    case 2: for (int i = 0; i < 3; i++) { irsend.sendSony(0xA90, 12); delay(40); } break;
-    case 3: irsend.sendNEC(0x00FF02FD, 32); break;
-  }
-  delay(150);
-  M5.Display.fillRect(0, 118, W, 20, C_BG);
-  M5.Display.setTextColor(C_GOOD, C_BG);
-  M5.Display.setCursor(6, 120); M5.Display.print("Sent!");
-}
-
 // ---------- IMU ----------
 void doIMU() {
   M5.Display.fillScreen(C_BG); header("Motion IMU");
@@ -433,7 +394,6 @@ void setup() {
   H = M5.Display.height();
   if (psramFound()) recBuf = (int16_t*) ps_malloc(REC_SAMPLES * sizeof(int16_t));
   M5.Imu.begin();
-  irsend.begin();
   splash();
   drawMenu();
 }
@@ -448,12 +408,11 @@ void loop() {
         case 0: state = S_WIFI;    doWifiScan(); break;
         case 1: state = S_WATCH;   doWatch(true); lastTick = millis(); break;
         case 2: state = S_NETTEST; doNetTest(); break;
-        case 3: state = S_IR;      M5.Power.setExtOutput(true); drawIR(); break;
-        case 4: state = S_IMU;     doIMU(); lastTick = millis(); break;
-        case 5: state = S_LEVEL;   doLevel(); lastTick = millis(); break;
-        case 6: state = S_TIMER;   tRun = false; drawTimer(); break;
-        case 7: state = S_REC;     drawRecIdle(); break;
-        case 8: state = S_INFO;    doInfo(); break;
+        case 3: state = S_IMU;     doIMU(); lastTick = millis(); break;
+        case 4: state = S_LEVEL;   doLevel(); lastTick = millis(); break;
+        case 5: state = S_TIMER;   tRun = false; drawTimer(); break;
+        case 6: state = S_REC;     drawRecIdle(); break;
+        case 7: state = S_INFO;    doInfo(); break;
       }
     }
     delay(5);
@@ -462,13 +421,12 @@ void loop() {
 
   // ---- inside a tool ----
   bool back = false;
-  if (state == S_IR || state == S_TIMER) {
-    if (M5.BtnB.pressedFor(600)) back = true;        // these use short-B internally
+  if (state == S_TIMER) {
+    if (M5.BtnB.pressedFor(600)) back = true;        // Timer uses short-B internally
   } else {
     if (M5.BtnB.wasClicked()) back = true;
   }
   if (back) {
-    if (state == S_IR) M5.Power.setExtOutput(false);
     if (state == S_NETTEST) WiFi.disconnect(true);
     state = S_MENU; WiFi.scanDelete(); drawMenu();
     delay(5); return;
@@ -481,10 +439,6 @@ void loop() {
       else if (millis() - lastTick > 4000) { doWatch(false); lastTick = millis(); }
       break;
     case S_NETTEST: if (M5.BtnA.wasClicked()) doNetTest(); break;
-    case S_IR:
-      if (M5.BtnA.wasClicked()) irSend();
-      if (M5.BtnB.wasClicked()) { irSel = (irSel + 1) % IR_N; drawIR(); }
-      break;
     case S_IMU:   if (millis() - lastTick > 150) { doIMU(); lastTick = millis(); } break;
     case S_LEVEL: if (millis() - lastTick > 120) { doLevel(); lastTick = millis(); } break;
     case S_TIMER:
