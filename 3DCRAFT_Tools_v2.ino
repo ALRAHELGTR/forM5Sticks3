@@ -1,19 +1,43 @@
 /*
-  3DCRAFT Tools  v2.1   |  M5StickS3 (ESP32-S3-N8R8)
+  3DCRAFT Pocket  v3.0   |  M5StickS3 (ESP32-S3-N8R8)
   Library: M5Unified
-  Controls:  A (front/KEY1)=Select/Action   B (side/KEY2)=Next/Back
+  A pocket smart device: creates its own Wi-Fi, serves an Arabic
+  control panel to your phone. Live mic listen, sensors, speaker.
+  Device buttons:  A = screen on/off    B = restart
 */
 
 #include <M5Unified.h>
 #include <WiFi.h>
+#include <WebServer.h>
 
-// ====== EDIT THESE for Net Test ======
-#define WIFI_SSID  "YOUR_WIFI"
-#define WIFI_PASS  "YOUR_PASS"
-// =====================================
+// ===== Wi-Fi mode =====
+// true  = device makes its own hotspot (works anywhere, no router)
+// false = device joins your home/office Wi-Fi (same network as phone)
+#define USE_AP      true
+#define AP_SSID     "3DCRAFT-Pocket"
+#define AP_PASS     "12345678"          // min 8 chars
+#define STA_SSID    "YOUR_WIFI"
+#define STA_PASS    "YOUR_PASS"
 
-#define FW_NAME "3DCRAFT"
-#define FW_SUB  "Tools v2.1"
+#define SAMPLE_RATE   16000
+#define LISTEN_SECS   1
+#define LISTEN_SAMPLES (SAMPLE_RATE * LISTEN_SECS)
+#define METER_SAMPLES  1600            // 0.1s for the level meter
+
+WebServer server(80);
+int16_t* recBuf = nullptr;             // listen buffer (PSRAM)
+int16_t  meterBuf[METER_SAMPLES];
+
+int W, H;
+bool screenOn = true;
+unsigned long lastUi = 0, lastSense = 0;
+
+// live sensor values
+float axv = 0, ayv = 0, azv = 0, gxv = 0, gyv = 0, gzv = 0;
+int   soundLvl = 0;        // 0..100
+bool  motion = false;
+float lastMag = 1.0;
+String ipStr = "";
 
 #define C_BG 0x0000
 #define C_TITLE 0xFD20
@@ -21,367 +45,186 @@
 #define C_DIM 0x8410
 #define C_SEL 0x07FF
 #define C_GOOD 0x07E0
-#define C_WARN 0xFFE0
 #define C_BAD 0xF800
 
-enum AppState { S_MENU, S_WIFI, S_WATCH, S_NETTEST, S_IMU, S_LEVEL, S_TIMER, S_REC, S_INFO };
-AppState state = S_MENU;
+// ---------- audio helpers ----------
+void micOn()  { if (!M5.Mic.isEnabled())  { M5.Speaker.end(); M5.Mic.begin(); } }
 
-const char* menuItems[] = {
-  "WiFi Scan", "Net Watch", "Net Test",
-  "Motion IMU", "Level", "Timer", "Recorder", "Sys Info"
-};
-const int MENU_N = 8;
-int menuSel = 0;
-
-#define REC_RATE 16000
-#define REC_SECS 4
-#define REC_SAMPLES (REC_RATE * REC_SECS)
-int16_t* recBuf = nullptr;
-
-int W, H;
-unsigned long lastTick = 0;
-
-String watchSSID = "";
-int watchEnc = -1;
-bool watchSet = false;
-
-int   tMin = 5;
-bool  tRun = false;
-long  tEndMs = 0;
-long  tRemain = 0;
-
-// ---------- helpers ----------
-const char* secLabel(int e) {
-  switch (e) {
-    case WIFI_AUTH_OPEN: return "OPEN";
-    case WIFI_AUTH_WEP: return "WEP";
-    case WIFI_AUTH_WPA_PSK: return "WPA";
-    case WIFI_AUTH_WPA2_PSK: return "WPA2";
-    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/2";
-    case WIFI_AUTH_WPA3_PSK: return "WPA3";
-    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/3";
-    default: return "SEC";
-  }
-}
-int secRating(int e) {
-  switch (e) {
-    case WIFI_AUTH_OPEN: return 0;
-    case WIFI_AUTH_WEP: return 1;
-    case WIFI_AUTH_WPA_PSK: return 2;
-    case WIFI_AUTH_WPA2_PSK:
-    case WIFI_AUTH_WPA_WPA2_PSK: return 3;
-    case WIFI_AUTH_WPA3_PSK:
-    case WIFI_AUTH_WPA2_WPA3_PSK: return 4;
-    default: return 3;
-  }
-}
-uint16_t secColor(int e) {
-  int r = secRating(e);
-  if (r <= 1) return C_BAD;
-  if (r == 2) return C_WARN;
-  return C_GOOD;
+int sampleSound() {           // records 0.1s, returns level 0..100
+  micOn();
+  if (!M5.Mic.record(meterBuf, METER_SAMPLES, SAMPLE_RATE)) return soundLvl;
+  while (M5.Mic.isRecording()) delay(1);
+  long sum = 0;
+  for (int i = 0; i < METER_SAMPLES; i++) { int v = meterBuf[i]; if (v < 0) v = -v; sum += v; }
+  int avg = sum / METER_SAMPLES;          // 0..~16000
+  int lvl = avg / 60; if (lvl > 100) lvl = 100;
+  return lvl;
 }
 
-void header(const char* t) {
-  M5.Display.fillRect(0, 0, W, 18, 0x2104);
-  M5.Display.setTextSize(1);
-  M5.Display.setTextColor(C_TITLE, 0x2104);
-  M5.Display.setCursor(3, 5);
-  M5.Display.print(t);
-  char bs[8];
-  sprintf(bs, "%d%%", M5.Power.getBatteryLevel());
-  M5.Display.setTextColor(C_TEXT, 0x2104);
-  M5.Display.setCursor(W - 28, 5);
-  M5.Display.print(bs);
+void doBeep(int f) {
+  M5.Mic.end();
+  M5.Speaker.begin();
+  M5.Speaker.tone(f, 300);
+  delay(350);
+  M5.Speaker.end();
+  micOn();
 }
 
-// ---------- splash ----------
-void splash() {
+// ---------- web page ----------
+const char PAGE[] PROGMEM = R"HTML(
+<!doctype html><html lang="ar" dir="rtl"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3DCRAFT Pocket</title>
+<style>
+ body{background:#0b0f14;color:#e8edf2;font-family:system-ui,Arial;margin:0;padding:16px}
+ h1{color:#ffb020;font-size:20px;margin:0 0 4px}
+ .sub{color:#8aa;font-size:12px;margin-bottom:14px}
+ .card{background:#121a22;border:1px solid #1e2a35;border-radius:12px;padding:14px;margin-bottom:12px}
+ .row{display:flex;justify-content:space-between;margin:6px 0;font-size:14px}
+ .lbl{color:#9ab}
+ .bar{height:10px;background:#1e2a35;border-radius:6px;overflow:hidden;margin-top:6px}
+ .fill{height:100%;background:#2bd576;width:0%}
+ button{background:#1b6ef3;color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:15px;width:100%;margin-top:8px}
+ button.alt{background:#28323c}
+ .dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#333}
+ .on{background:#ff4040}
+ audio{width:100%;margin-top:8px}
+</style></head><body>
+<h1>3DCRAFT Pocket</h1>
+<div class="sub">لوحة التحكم — جهازك الذكي بالجيب</div>
+
+<div class="card">
+  <b>الاستماع المباشر</b>
+  <div class="sub">صوت المكان يوصلك للموبايل عبر الواي فاي</div>
+  <audio id="au" controls></audio>
+  <button id="btnL" onclick="toggleListen()">▶ ابدأ الاستماع</button>
+</div>
+
+<div class="card">
+  <div class="row"><span class="lbl">مستوى الصوت</span><span id="sv">0%</span></div>
+  <div class="bar"><div class="fill" id="sf"></div></div>
+  <div class="row" style="margin-top:10px"><span class="lbl">حركة</span><span class="dot" id="md"></span></div>
+</div>
+
+<div class="card">
+  <b>الحركة (IMU)</b>
+  <div class="row"><span class="lbl">Accel X/Y/Z</span><span id="ac">-</span></div>
+  <div class="row"><span class="lbl">Gyro X/Y/Z</span><span id="gy">-</span></div>
+</div>
+
+<div class="card">
+  <div class="row"><span class="lbl">البطارية</span><span id="bat">-</span></div>
+  <button class="alt" onclick="beep()">🔊 تشغيل صفير</button>
+</div>
+
+<script>
+let listening=false, au=document.getElementById('au');
+function toggleListen(){
+  listening=!listening;
+  document.getElementById('btnL').textContent = listening?'⏹ إيقاف الاستماع':'▶ ابدأ الاستماع';
+  if(listening) nextClip();
+}
+function nextClip(){ if(listening){ au.src='/listen.wav?x='+Date.now(); au.play().catch(()=>{}); } }
+au.onended=nextClip;
+au.onerror=()=>{ if(listening) setTimeout(nextClip,600); };
+function beep(){ fetch('/beep'); }
+async function tick(){
+  try{
+    let r=await fetch('/status'); let j=await r.json();
+    document.getElementById('sv').textContent=j.snd+'%';
+    document.getElementById('sf').style.width=j.snd+'%';
+    document.getElementById('md').className='dot'+(j.mot?' on':'');
+    document.getElementById('ac').textContent=j.ax+' / '+j.ay+' / '+j.az;
+    document.getElementById('gy').textContent=j.gx+' / '+j.gy+' / '+j.gz;
+    document.getElementById('bat').textContent=j.bat+'%';
+  }catch(e){}
+}
+setInterval(tick,600); tick();
+</script>
+</body></html>
+)HTML";
+
+// ---------- handlers ----------
+void handleRoot() { server.send_P(200, "text/html", PAGE); }
+
+void handleStatus() {
+  char buf[220];
+  snprintf(buf, sizeof(buf),
+    "{\"bat\":%d,\"snd\":%d,\"mot\":%s,\"ax\":\"%.2f\",\"ay\":\"%.2f\",\"az\":\"%.2f\",\"gx\":\"%.0f\",\"gy\":\"%.0f\",\"gz\":\"%.0f\"}",
+    M5.Power.getBatteryLevel(), soundLvl, motion ? "true" : "false",
+    axv, ayv, azv, gxv, gyv, gzv);
+  server.send(200, "application/json", buf);
+}
+
+void handleBeep() { doBeep(4000); server.send(200, "text/plain", "ok"); }
+
+void handleListen() {
+  if (!recBuf) { server.send(500, "text/plain", "no buffer"); return; }
+  micOn();
+  if (!M5.Mic.record(recBuf, LISTEN_SAMPLES, SAMPLE_RATE)) { server.send(500, "text/plain", "mic err"); return; }
+  while (M5.Mic.isRecording()) delay(1);
+
+  uint32_t dataBytes = LISTEN_SAMPLES * 2;
+  uint32_t fileLen = 44 + dataBytes;
+  uint8_t h[44];
+  memcpy(h, "RIFF", 4);
+  uint32_t chunk = fileLen - 8;
+  h[4]=chunk; h[5]=chunk>>8; h[6]=chunk>>16; h[7]=chunk>>24;
+  memcpy(h+8, "WAVEfmt ", 8);
+  h[16]=16; h[17]=0; h[18]=0; h[19]=0;        // fmt size
+  h[20]=1;  h[21]=0;                           // PCM
+  h[22]=1;  h[23]=0;                           // mono
+  uint32_t sr = SAMPLE_RATE;
+  h[24]=sr; h[25]=sr>>8; h[26]=sr>>16; h[27]=sr>>24;
+  uint32_t br = SAMPLE_RATE * 2;
+  h[28]=br; h[29]=br>>8; h[30]=br>>16; h[31]=br>>24;
+  h[32]=2; h[33]=0;                            // block align
+  h[34]=16; h[35]=0;                           // bits
+  memcpy(h+36, "data", 4);
+  h[40]=dataBytes; h[41]=dataBytes>>8; h[42]=dataBytes>>16; h[43]=dataBytes>>24;
+
+  WiFiClient client = server.client();
+  client.print("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: ");
+  client.print(fileLen);
+  client.print("\r\nConnection: close\r\n\r\n");
+  client.write(h, 44);
+  client.write((uint8_t*)recBuf, dataBytes);
+}
+
+// ---------- device screen ----------
+void drawScreen() {
   M5.Display.fillScreen(C_BG);
   M5.Display.setTextSize(2);
   M5.Display.setTextColor(C_TITLE);
-  M5.Display.setCursor(8, 70);
-  M5.Display.print(FW_NAME);
+  M5.Display.setCursor(6, 8); M5.Display.print("Pocket");
   M5.Display.setTextSize(1);
-  M5.Display.setTextColor(C_SEL);
-  M5.Display.setCursor(30, 95);
-  M5.Display.print(FW_SUB);
-  M5.Display.fillCircle(W / 2, 140, 18, 0x045F);
-  M5.Display.fillTriangle(W / 2 + 16, 140, W / 2 + 34, 128, W / 2 + 34, 152, 0x045F);
-  M5.Display.fillCircle(W / 2 - 6, 135, 2, C_BG);
-  delay(1500);
-}
+  M5.Display.setTextColor(C_SEL); M5.Display.setCursor(6, 30); M5.Display.print("v3.0  ready");
 
-// ---------- menu ----------
-void drawMenu() {
-  M5.Display.fillScreen(C_BG);
-  header(FW_NAME);
-  for (int i = 0; i < MENU_N; i++) {
-    int y = 26 + i * 22;
-    if (i == menuSel) {
-      M5.Display.fillRoundRect(4, y - 2, W - 8, 19, 4, 0x18E3);
-      M5.Display.setTextColor(C_SEL, 0x18E3);
-    } else {
-      M5.Display.setTextColor(C_TEXT, C_BG);
-    }
-    M5.Display.setTextSize(1);
-    M5.Display.setCursor(12, y + 3);
-    M5.Display.print(menuItems[i]);
-  }
   M5.Display.setTextColor(C_DIM, C_BG);
-  M5.Display.setCursor(6, H - 12);
-  M5.Display.print("B:next  A:open");
-}
-
-// ---------- WiFi scan ----------
-void doWifiScan() {
-  M5.Display.fillScreen(C_BG); header("WiFi Scan");
+  M5.Display.setCursor(6, 52); M5.Display.print(USE_AP ? "AP (hotspot)" : "Wi-Fi join");
   M5.Display.setTextColor(C_TEXT, C_BG);
-  M5.Display.setCursor(6, 40); M5.Display.print("Scanning...");
-  WiFi.mode(WIFI_STA); WiFi.disconnect(); delay(100);
-  int n = WiFi.scanNetworks();
-  M5.Display.fillScreen(C_BG); header("WiFi Scan");
-  if (n <= 0) {
-    M5.Display.setTextColor(C_WARN, C_BG);
-    M5.Display.setCursor(6, 40); M5.Display.print("No networks");
-  } else {
-    int show = n < 9 ? n : 9;
-    for (int i = 0; i < show; i++) {
-      int y = 24 + i * 22;
-      int enc = WiFi.encryptionType(i);
-      String ss = WiFi.SSID(i);
-      if (ss.length() == 0) ss = "<hidden>";
-      if (ss.length() > 14) ss = ss.substring(0, 14);
-      M5.Display.setTextSize(1);
-      M5.Display.setTextColor(C_TEXT, C_BG);
-      M5.Display.setCursor(4, y); M5.Display.print(ss);
-      M5.Display.setTextColor(secColor(enc), C_BG);
-      M5.Display.setCursor(4, y + 9);
-      M5.Display.printf("%ddB ch%d %s", WiFi.RSSI(i), WiFi.channel(i), secLabel(enc));
-    }
-  }
+  M5.Display.setCursor(6, 66); M5.Display.print(USE_AP ? AP_SSID : STA_SSID);
+  if (USE_AP) { M5.Display.setCursor(6, 80); M5.Display.print("pass:" AP_PASS); }
+  M5.Display.setCursor(6, 96); M5.Display.print(ipStr);
+
   M5.Display.setTextColor(C_DIM, C_BG);
-  M5.Display.setCursor(6, H - 12); M5.Display.print("A:rescan B:back");
-  WiFi.scanDelete();
+  M5.Display.setCursor(6, 118); M5.Display.print("open in phone browser");
 }
 
-// ---------- Net Watch ----------
-void pickWatch() {
-  WiFi.mode(WIFI_STA); WiFi.disconnect(); delay(100);
-  int n = WiFi.scanNetworks();
-  int best = -1, bestR = -999;
-  for (int i = 0; i < n; i++)
-    if (WiFi.SSID(i).length() > 0 && WiFi.RSSI(i) > bestR) { bestR = WiFi.RSSI(i); best = i; }
-  if (best >= 0) { watchSSID = WiFi.SSID(best); watchEnc = WiFi.encryptionType(best); watchSet = true; }
-  WiFi.scanDelete();
-}
-void doWatch(bool repick) {
-  if (repick || !watchSet) {
-    M5.Display.fillScreen(C_BG); header("Net Watch");
-    M5.Display.setTextColor(C_TEXT, C_BG);
-    M5.Display.setCursor(6, 40); M5.Display.print("Picking network...");
-    pickWatch();
-  }
-  WiFi.mode(WIFI_STA); WiFi.disconnect(); delay(80);
-  int n = WiFi.scanNetworks();
-  int count = 0, bestR = -999, curEnc = watchEnc, ch = 0;
-  for (int i = 0; i < n; i++)
-    if (WiFi.SSID(i) == watchSSID) {
-      count++;
-      if (WiFi.RSSI(i) > bestR) { bestR = WiFi.RSSI(i); curEnc = WiFi.encryptionType(i); ch = WiFi.channel(i); }
-    }
-  WiFi.scanDelete();
-  M5.Display.fillScreen(C_BG); header("Net Watch");
+void drawLive() {
+  // sound bar + motion dot + battery, bottom area
+  M5.Display.fillRect(0, 138, W, 60, C_BG);
   M5.Display.setTextSize(1);
-  M5.Display.setTextColor(C_SEL, C_BG); M5.Display.setCursor(6, 26); M5.Display.print("Target:");
-  M5.Display.setTextColor(C_TEXT, C_BG); M5.Display.setCursor(6, 38);
-  String s = watchSSID; if (s.length() > 18) s = s.substring(0, 18);
-  M5.Display.print(s.length() ? s : "(none)");
-  if (!watchSet) {
-    M5.Display.setTextColor(C_WARN, C_BG); M5.Display.setCursor(6, 60); M5.Display.print("No network found");
-  } else {
-    M5.Display.setTextColor(C_TEXT, C_BG);
-    M5.Display.setCursor(6, 60); M5.Display.printf("Signal: %d dB", bestR > -999 ? bestR : 0);
-    M5.Display.setCursor(6, 74); M5.Display.printf("Channel: %d", ch);
-    M5.Display.setTextColor(secColor(curEnc), C_BG);
-    M5.Display.setCursor(6, 88); M5.Display.printf("Sec: %s", secLabel(curEnc));
-    int r = secRating(curEnc);
-    const char* v = r >= 4 ? "Very good" : r == 3 ? "Good" : r == 2 ? "Medium" : r == 1 ? "Bad" : "Horrible";
-    M5.Display.setCursor(6, 102); M5.Display.printf("Rating: %s", v);
-    int y = 126; bool alert = false;
-    if (bestR <= -900) { M5.Display.setTextColor(C_WARN, C_BG); M5.Display.setCursor(6, y); M5.Display.print("! Target not seen"); y += 14; alert = true; }
-    if (count > 1) { M5.Display.setTextColor(C_BAD, C_BG); M5.Display.setCursor(6, y); M5.Display.print("!! DUPLICATE SSID"); y += 14; alert = true; }
-    if (curEnc != watchEnc && bestR > -900) { M5.Display.setTextColor(C_BAD, C_BG); M5.Display.setCursor(6, y); M5.Display.print("!! SECURITY CHANGED"); y += 14; alert = true; }
-    if (!alert) { M5.Display.setTextColor(C_GOOD, C_BG); M5.Display.setCursor(6, y); M5.Display.print("Status: OK"); }
-  }
-  M5.Display.setTextColor(C_DIM, C_BG); M5.Display.setCursor(6, H - 12); M5.Display.print("A:repick B:back");
-}
-
-// ---------- Net Test ----------
-void doNetTest() {
-  M5.Display.fillScreen(C_BG); header("Net Test");
-  M5.Display.setTextColor(C_TEXT, C_BG); M5.Display.setTextSize(1);
-  M5.Display.setCursor(6, 30); M5.Display.print("Connecting WiFi...");
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  unsigned long dl = millis() + 9000;
-  while (WiFi.status() != WL_CONNECTED && millis() < dl) {
-    M5.update();
-    if (M5.BtnB.wasClicked()) return;
-    delay(150);
-  }
-  M5.Display.fillScreen(C_BG); header("Net Test");
-  if (WiFi.status() != WL_CONNECTED) {
-    M5.Display.setTextColor(C_BAD, C_BG);
-    M5.Display.setCursor(6, 40); M5.Display.print("WiFi FAILED");
-    M5.Display.setTextColor(C_DIM, C_BG);
-    M5.Display.setCursor(6, 56); M5.Display.print("Check SSID/PASS");
-  } else {
-    M5.Display.setTextColor(C_GOOD, C_BG);
-    M5.Display.setCursor(6, 26); M5.Display.print("WiFi: Connected");
-    M5.Display.setTextColor(C_TEXT, C_BG);
-    M5.Display.setCursor(6, 40); M5.Display.print("IP: " + WiFi.localIP().toString());
-    M5.Display.setCursor(6, 54); M5.Display.print("GW: " + WiFi.gatewayIP().toString());
-    M5.Display.setCursor(6, 68); M5.Display.printf("RSSI: %d dB", WiFi.RSSI());
-    M5.Display.setCursor(6, 86); M5.Display.print("Testing net...");
-    WiFiClient c;
-    unsigned long t0 = millis();
-    bool ok = c.connect(IPAddress(8, 8, 8, 8), 53);
-    long ms = millis() - t0;
-    c.stop();
-    M5.Display.fillRect(0, 86, W, 14, C_BG);
-    if (ok) {
-      M5.Display.setTextColor(C_GOOD, C_BG);
-      M5.Display.setCursor(6, 86); M5.Display.printf("Internet OK %ldms", ms);
-    } else {
-      M5.Display.setTextColor(C_BAD, C_BG);
-      M5.Display.setCursor(6, 86); M5.Display.print("No internet");
-    }
-  }
+  M5.Display.setTextColor(C_DIM, C_BG); M5.Display.setCursor(6, 140); M5.Display.print("SND");
+  int bw = (W - 40) * soundLvl / 100;
+  M5.Display.drawRect(34, 140, W - 40, 8, C_DIM);
+  M5.Display.fillRect(34, 140, bw, 8, C_GOOD);
+  M5.Display.setTextColor(C_DIM, C_BG); M5.Display.setCursor(6, 156); M5.Display.print("MOT");
+  M5.Display.fillCircle(44, 160, 5, motion ? C_BAD : 0x2104);
+  M5.Display.setTextColor(C_TEXT, C_BG);
+  M5.Display.setCursor(6, 176); M5.Display.printf("Batt %d%%", M5.Power.getBatteryLevel());
   M5.Display.setTextColor(C_DIM, C_BG);
-  M5.Display.setCursor(6, H - 12); M5.Display.print("A:retest B:back");
-}
-
-// ---------- IMU ----------
-void doIMU() {
-  M5.Display.fillScreen(C_BG); header("Motion IMU");
-  M5.Imu.update();
-  auto d = M5.Imu.getImuData();
-  M5.Display.setTextSize(1);
-  M5.Display.setTextColor(C_SEL, C_BG); M5.Display.setCursor(6, 28); M5.Display.print("Accel (g)");
-  M5.Display.setTextColor(C_TEXT, C_BG);
-  M5.Display.setCursor(6, 42); M5.Display.printf("X:%+.2f", d.accel.x);
-  M5.Display.setCursor(6, 54); M5.Display.printf("Y:%+.2f", d.accel.y);
-  M5.Display.setCursor(6, 66); M5.Display.printf("Z:%+.2f", d.accel.z);
-  M5.Display.setTextColor(C_SEL, C_BG); M5.Display.setCursor(6, 86); M5.Display.print("Gyro (dps)");
-  M5.Display.setTextColor(C_TEXT, C_BG);
-  M5.Display.setCursor(6, 100); M5.Display.printf("X:%+.1f", d.gyro.x);
-  M5.Display.setCursor(6, 112); M5.Display.printf("Y:%+.1f", d.gyro.y);
-  M5.Display.setCursor(6, 124); M5.Display.printf("Z:%+.1f", d.gyro.z);
-  M5.Display.setTextColor(C_DIM, C_BG); M5.Display.setCursor(6, H - 12); M5.Display.print("B:back");
-}
-
-// ---------- Level ----------
-void doLevel() {
-  M5.Display.fillScreen(C_BG); header("Level");
-  M5.Imu.update();
-  auto d = M5.Imu.getImuData();
-  float roll  = atan2(d.accel.y, d.accel.z) * 57.2958;
-  float pitch = atan2(-d.accel.x, sqrt(d.accel.y * d.accel.y + d.accel.z * d.accel.z)) * 57.2958;
-  M5.Display.setTextSize(1);
-  M5.Display.setTextColor(C_TEXT, C_BG);
-  M5.Display.setCursor(6, 26); M5.Display.printf("Pitch: %+.1f", pitch);
-  M5.Display.setCursor(6, 40); M5.Display.printf("Roll : %+.1f", roll);
-  int cx = W / 2, cy = 150, R = 46;
-  M5.Display.drawCircle(cx, cy, R, C_DIM);
-  M5.Display.drawCircle(cx, cy, 6, C_DIM);
-  M5.Display.drawFastHLine(cx - R, cy, 2 * R, 0x4208);
-  M5.Display.drawFastVLine(cx, cy - R, 2 * R, 0x4208);
-  int bx = constrain(cx + (int)(d.accel.x * R), cx - R, cx + R);
-  int by = constrain(cy + (int)(d.accel.y * R), cy - R, cy + R);
-  bool flat = (fabs(pitch) < 2 && fabs(roll) < 2);
-  M5.Display.fillCircle(bx, by, 7, flat ? C_GOOD : C_WARN);
-  M5.Display.setTextColor(flat ? C_GOOD : C_DIM, C_BG);
-  M5.Display.setCursor(6, 210); M5.Display.print(flat ? "LEVEL" : "");
-  M5.Display.setTextColor(C_DIM, C_BG); M5.Display.setCursor(6, H - 12); M5.Display.print("B:back");
-}
-
-// ---------- Timer ----------
-void drawTimer() {
-  M5.Display.fillScreen(C_BG); header("Timer");
-  M5.Display.setTextSize(1);
-  if (!tRun) {
-    M5.Display.setTextColor(C_TEXT, C_BG);
-    M5.Display.setCursor(6, 40); M5.Display.print("Set minutes:");
-    M5.Display.setTextColor(C_SEL, C_BG); M5.Display.setTextSize(4);
-    char b[8]; sprintf(b, "%02d", tMin);
-    M5.Display.setCursor(35, 80); M5.Display.print(b);
-    M5.Display.setTextSize(1);
-    M5.Display.setTextColor(C_DIM, C_BG);
-    M5.Display.setCursor(6, H - 12); M5.Display.print("A:start B:+1min");
-  } else {
-    long rem = tRemain; if (rem < 0) rem = 0;
-    int mm = rem / 60, ss = rem % 60;
-    M5.Display.setTextColor(rem <= 10 ? C_BAD : C_GOOD, C_BG);
-    M5.Display.setTextSize(4);
-    char b[8]; sprintf(b, "%02d:%02d", mm, ss);
-    M5.Display.setCursor(6, 90); M5.Display.print(b);
-    M5.Display.setTextSize(1);
-    M5.Display.setTextColor(C_DIM, C_BG);
-    M5.Display.setCursor(6, H - 12); M5.Display.print("A:stop  B:back");
-  }
-}
-void timerBeep() {
-  M5.Speaker.begin();
-  for (int i = 0; i < 4; i++) { M5.Speaker.tone(4000, 180); delay(260); }
-}
-
-// ---------- Recorder ----------
-void drawRecIdle() {
-  M5.Display.fillScreen(C_BG); header("Recorder");
-  M5.Display.setTextSize(1); M5.Display.setTextColor(C_TEXT, C_BG);
-  M5.Display.setCursor(6, 50); M5.Display.printf("Record %ds then", REC_SECS);
-  M5.Display.setCursor(6, 64); M5.Display.print("auto playback");
-  M5.Display.setTextColor(C_DIM, C_BG);
-  M5.Display.setCursor(6, H - 12); M5.Display.print("A:record B:back");
-}
-void doRecord() {
-  if (!recBuf) {
-    M5.Display.fillScreen(C_BG); header("Recorder");
-    M5.Display.setTextColor(C_BAD, C_BG); M5.Display.setCursor(6, 50); M5.Display.print("No PSRAM buffer"); return;
-  }
-  M5.Speaker.end(); M5.Mic.begin();
-  M5.Display.fillScreen(C_BG); header("Recorder");
-  M5.Display.setTextSize(2); M5.Display.setTextColor(C_BAD, C_BG);
-  M5.Display.setCursor(20, 90); M5.Display.print("REC...");
-  M5.Mic.record(recBuf, REC_SAMPLES, REC_RATE);
-  while (M5.Mic.isRecording()) delay(10);
-  M5.Mic.end(); M5.Speaker.begin();
-  M5.Display.fillScreen(C_BG); header("Recorder");
-  M5.Display.setTextSize(2); M5.Display.setTextColor(C_GOOD, C_BG);
-  M5.Display.setCursor(10, 90); M5.Display.print("PLAY...");
-  M5.Speaker.playRaw(recBuf, REC_SAMPLES, REC_RATE);
-  while (M5.Speaker.isPlaying()) delay(10);
-  M5.Display.setTextSize(1); drawRecIdle();
-}
-
-// ---------- System Info ----------
-void doInfo() {
-  M5.Display.fillScreen(C_BG); header("Sys Info");
-  M5.Display.setTextSize(1); M5.Display.setTextColor(C_TEXT, C_BG);
-  int y = 26, dy = 13;
-  M5.Display.setCursor(4, y); M5.Display.printf("Chip: %s", ESP.getChipModel()); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("Cores: %d", ESP.getChipCores()); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("CPU: %dMHz", getCpuFrequencyMhz()); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("Flash: %dMB", ESP.getFlashChipSize() / 1048576); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("PSRAM: %dKB", ESP.getPsramSize() / 1024); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("Heap: %dKB", ESP.getFreeHeap() / 1024); y += dy;
-  uint8_t mac[6]; WiFi.macAddress(mac);
-  M5.Display.setCursor(4, y); M5.Display.printf("MAC:%02X%02X%02X", mac[0], mac[1], mac[2]); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("    %02X%02X%02X", mac[3], mac[4], mac[5]); y += dy;
-  M5.Display.setCursor(4, y); M5.Display.printf("Batt: %d%%", M5.Power.getBatteryLevel()); y += dy;
-  M5.Display.setTextColor(C_DIM, C_BG); M5.Display.setCursor(6, H - 12); M5.Display.print("B:back");
+  M5.Display.setCursor(6, H - 12); M5.Display.print("A:screen B:restart");
 }
 
 // ---------- setup / loop ----------
@@ -392,70 +235,60 @@ void setup() {
   M5.Display.setBrightness(120);
   W = M5.Display.width();
   H = M5.Display.height();
-  if (psramFound()) recBuf = (int16_t*) ps_malloc(REC_SAMPLES * sizeof(int16_t));
   M5.Imu.begin();
-  splash();
-  drawMenu();
+  if (psramFound()) recBuf = (int16_t*) ps_malloc(LISTEN_SAMPLES * sizeof(int16_t));
+
+  if (USE_AP) {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    ipStr = WiFi.softAPIP().toString();
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(STA_SSID, STA_PASS);
+    unsigned long dl = millis() + 12000;
+    while (WiFi.status() != WL_CONNECTED && millis() < dl) delay(200);
+    ipStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "no wifi";
+  }
+
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.on("/listen.wav", handleListen);
+  server.on("/beep", handleBeep);
+  server.begin();
+
+  micOn();
+  drawScreen();
+  drawLive();
 }
 
 void loop() {
   M5.update();
+  server.handleClient();
 
-  if (state == S_MENU) {
-    if (M5.BtnB.wasClicked()) { menuSel = (menuSel + 1) % MENU_N; drawMenu(); }
-    if (M5.BtnA.wasClicked()) {
-      switch (menuSel) {
-        case 0: state = S_WIFI;    doWifiScan(); break;
-        case 1: state = S_WATCH;   doWatch(true); lastTick = millis(); break;
-        case 2: state = S_NETTEST; doNetTest(); break;
-        case 3: state = S_IMU;     doIMU(); lastTick = millis(); break;
-        case 4: state = S_LEVEL;   doLevel(); lastTick = millis(); break;
-        case 5: state = S_TIMER;   tRun = false; drawTimer(); break;
-        case 6: state = S_REC;     drawRecIdle(); break;
-        case 7: state = S_INFO;    doInfo(); break;
-      }
-    }
-    delay(5);
-    return;
+  // buttons
+  if (M5.BtnA.wasClicked()) {
+    screenOn = !screenOn;
+    M5.Display.setBrightness(screenOn ? 120 : 0);
   }
+  if (M5.BtnB.pressedFor(800)) { ESP.restart(); }
 
-  // ---- inside a tool ----
-  bool back = false;
-  if (state == S_TIMER) {
-    if (M5.BtnB.pressedFor(600)) back = true;        // Timer uses short-B internally
-  } else {
-    if (M5.BtnB.wasClicked()) back = true;
-  }
-  if (back) {
-    if (state == S_NETTEST) WiFi.disconnect(true);
-    state = S_MENU; WiFi.scanDelete(); drawMenu();
-    delay(5); return;
+  // sensors every ~400ms
+  if (millis() - lastSense > 400) {
+    lastSense = millis();
+    M5.Imu.update();
+    auto d = M5.Imu.getImuData();
+    axv = d.accel.x; ayv = d.accel.y; azv = d.accel.z;
+    gxv = d.gyro.x;  gyv = d.gyro.y;  gzv = d.gyro.z;
+    float mag = sqrt(axv * axv + ayv * ayv + azv * azv);
+    motion = (fabs(mag - lastMag) > 0.15);
+    lastMag = mag;
+    soundLvl = sampleSound();
   }
 
-  switch (state) {
-    case S_WIFI:    if (M5.BtnA.wasClicked()) doWifiScan(); break;
-    case S_WATCH:
-      if (M5.BtnA.wasClicked()) { doWatch(true); lastTick = millis(); }
-      else if (millis() - lastTick > 4000) { doWatch(false); lastTick = millis(); }
-      break;
-    case S_NETTEST: if (M5.BtnA.wasClicked()) doNetTest(); break;
-    case S_IMU:   if (millis() - lastTick > 150) { doIMU(); lastTick = millis(); } break;
-    case S_LEVEL: if (millis() - lastTick > 120) { doLevel(); lastTick = millis(); } break;
-    case S_TIMER:
-      if (!tRun) {
-        if (M5.BtnB.wasClicked()) { tMin = tMin % 60 + 1; drawTimer(); }
-        if (M5.BtnA.wasClicked()) { tRun = true; tEndMs = millis() + (long)tMin * 60000L; drawTimer(); lastTick = 0; }
-      } else {
-        if (M5.BtnA.wasClicked()) { tRun = false; drawTimer(); }
-        else {
-          tRemain = (tEndMs - (long)millis()) / 1000;
-          if (tRemain <= 0) { tRun = false; drawTimer(); timerBeep(); drawTimer(); }
-          else if (millis() - lastTick > 300) { drawTimer(); lastTick = millis(); }
-        }
-      }
-      break;
-    case S_REC:   if (M5.BtnA.wasClicked()) doRecord(); break;
-    default: break;
+  // screen refresh every ~500ms
+  if (screenOn && millis() - lastUi > 500) {
+    lastUi = millis();
+    drawLive();
   }
-  delay(5);
+  delay(2);
 }
