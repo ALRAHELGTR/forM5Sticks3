@@ -1,10 +1,10 @@
 /*
-  3DCRAFT Pocket  v4.0  (Trainable)   |  M5StickS3 (ESP32-S3-N8R8)
+  3DCRAFT Pocket  v4.1  (Trainable + Animated)  |  M5StickS3 (ESP32-S3-N8R8)
   Library: M5Unified
-  A trainable pocket robot: rules engine  WHEN <trigger> -> DO <action>.
-  Train hand gestures on the IMU. Configure from the Wi-Fi web panel.
-  Settings are saved in flash (survive power off).
-  Buttons:  A = next theme    B(hold) = restart
+  A trainable pocket robot: rules engine WHEN <trigger> -> DO <action>,
+  train hand gestures on the IMU, configure from the Wi-Fi web panel.
+  A round robot roams the screen and tumbles. Side button opens a menu.
+  Buttons:  A = pet (happy) / menu-select   B = open menu / menu-next
 */
 
 #include <M5Unified.h>
@@ -26,38 +26,49 @@ int W, H;
 String ipStr = "";
 String devName = "POCKET";
 
-// ---- triggers & actions ----
 enum Trig { T_G1, T_G2, T_G3, T_CLAP, T_SHAKE, T_TILTL, T_TILTR, N_TRIG };
 enum Act  { A_NONE, A_BEEP, A_HAPPY, A_ALERT, A_SLEEP, A_MSG, N_ACT };
-int    rule[N_TRIG]  = { A_HAPPY, A_BEEP, A_ALERT, A_BEEP, A_ALERT, A_NONE, A_NONE };
+int    rule[N_TRIG] = { A_HAPPY, A_BEEP, A_ALERT, A_BEEP, A_ALERT, A_NONE, A_NONE };
 String msgText[N_TRIG];
 unsigned long lastFire[N_TRIG] = {0};
 
-// ---- gestures ----
 #define GN   3
-#define GLEN 24          // frames per gesture (~1s @ 40ms)
+#define GLEN 24
 float gTempl[GN][GLEN * 6];
 bool  gTrained[GN] = { false, false, false };
-int   sens = 5;          // 1..10 (higher = easier match)
+int   sens = 5;
 
-// ---- live sensors ----
 float axv = 0, ayv = 0, azv = 1, gxv = 0, gyv = 0, gzv = 0;
 int   soundLvl = 0;
 bool  motion = false;
 float lastMag = 1.0;
 
-// ---- capture state machine ----
 enum Cap { CAP_NONE, CAP_TRAIN, CAP_RECOG };
 int  capMode = CAP_NONE, capG = -1, capIdx = 0;
 float capBuf[GLEN * 6];
 unsigned long lastCapTick = 0, recogCooldown = 0;
 
-// ---- expression ----
 enum Expr { E_IDLE, E_HAPPY, E_ALERT, E_SLEEP };
 int  expr = E_IDLE;
 unsigned long exprUntil = 0, nextBlink = 0, blinkEnd = 0;
 String screenMsg = "";
 unsigned long msgUntil = 0;
+
+// robot motion
+float rx = 67, ry = 70, vx = 1.5, vy = 1.2, bodyAngle = 0;
+bool  flipping = false;
+unsigned long nextFlip = 0;
+#define RROB 26
+#define PLAY_TOP 24
+#define PLAY_BOT 140
+
+// menu
+bool menuOpen = false;
+int  menuSel = 0;
+const char* menuItems[] = { "Theme", "Brightness", "Screen Off", "Restart", "Close" };
+const int MENU_N = 5;
+bool screenOn = true;
+int  brightVal = 120;
 
 uint16_t themes[] = { 0x07FF, 0xFD20, 0x2FEC, 0xFB56, 0xBD9F };
 const int THEME_N = 5;
@@ -121,34 +132,31 @@ void doAction(int a, int t) {
 }
 void fireTrigger(int t) {
   unsigned long now = millis();
-  if (now - lastFire[t] < 1200) return;      // cooldown
+  if (now - lastFire[t] < 1200) return;
   lastFire[t] = now;
   if (rule[t] != A_NONE) doAction(rule[t], t);
 }
 
-// ---------- gesture match ----------
+// ---------- gestures ----------
 float gestDist(int g) {
-  float s = 0;
-  for (int i = 0; i < GLEN * 6; i++) { float d = capBuf[i] - gTempl[g][i]; s += d * d; }
-  return s;
+  float s = 0; for (int i = 0; i < GLEN * 6; i++) { float d = capBuf[i] - gTempl[g][i]; s += d * d; } return s;
 }
 void finishCapture() {
   if (capMode == CAP_TRAIN) {
     for (int i = 0; i < GLEN * 6; i++) gTempl[capG][i] = capBuf[i];
-    gTrained[capG] = true;
-    saveAll();
+    gTrained[capG] = true; saveAll();
     screenMsg = "Gesture " + String(capG + 1) + " saved"; msgUntil = millis() + 1800;
     expr = E_HAPPY; exprUntil = millis() + 1500;
   } else if (capMode == CAP_RECOG) {
     int best = -1; float bd = 1e18;
     for (int g = 0; g < GN; g++) if (gTrained[g]) { float d = gestDist(g); if (d < bd) { bd = d; best = g; } }
-    float thr = 60.0 + sens * 40.0;          // sensitivity -> threshold
+    float thr = 60.0 + sens * 40.0;
     if (best >= 0 && bd < thr) fireTrigger((Trig)best);
     recogCooldown = millis() + 900;
   }
   capMode = CAP_NONE; capG = -1; capIdx = 0;
 }
-void capTick() {                              // one frame into capBuf
+void capTick() {
   int b = capIdx * 6;
   capBuf[b + 0] = axv; capBuf[b + 1] = ayv; capBuf[b + 2] = azv;
   capBuf[b + 3] = gxv / 100.0; capBuf[b + 4] = gyv / 100.0; capBuf[b + 5] = gzv / 100.0;
@@ -156,67 +164,137 @@ void capTick() {                              // one frame into capBuf
   if (capIdx >= GLEN) finishCapture();
 }
 
-// ---------- face ----------
-void drawFace(int cx, int cy, uint16_t ac) {
-  unsigned long now = millis();
-  if (now > nextBlink) { blinkEnd = now + 130; nextBlink = now + 2600 + (now % 1800); }
-  bool blink = now < blinkEnd && expr == E_IDLE;
-  canvas.fillRoundRect(cx - 36, cy - 32, 72, 60, 16, C_PANEL);
-  canvas.drawRoundRect(cx - 36, cy - 32, 72, 60, 16, ac);
-  int ex = constrain((int)(ayv * 6), -4, 4);
-  for (int s = -1; s <= 1; s += 2) {
-    int eyeX = cx + s * 15, eyeY = cy - 4;
-    if (expr == E_SLEEP || blink) { canvas.drawFastHLine(eyeX - 7, eyeY, 14, ac); }
-    else if (expr == E_HAPPY)     { canvas.drawLine(eyeX - 7, eyeY + 3, eyeX, eyeY - 4, ac); canvas.drawLine(eyeX, eyeY - 4, eyeX + 7, eyeY + 3, ac); }
-    else if (expr == E_ALERT)     { canvas.drawCircle(eyeX, eyeY, 8, 0xFFFF); canvas.fillCircle(eyeX + ex, eyeY, 3, 0xFFFF); }
-    else { canvas.fillRoundRect(eyeX - 8, eyeY - 9, 16, 18, 6, 0xFFFF); canvas.fillCircle(eyeX + ex, eyeY, 4, 0); }
-  }
-  // mouth
-  if (expr == E_HAPPY)      { canvas.drawLine(cx - 10, cy + 14, cx, cy + 20, ac); canvas.drawLine(cx, cy + 20, cx + 10, cy + 14, ac); }
-  else if (expr == E_ALERT) { canvas.fillCircle(cx, cy + 16, 5, ac); }
-  else if (expr == E_SLEEP) { canvas.setTextColor(ac); canvas.setCursor(cx + 20, cy - 24); canvas.print("z"); }
-  else { int mh = 3 + soundLvl / 14; canvas.fillRoundRect(cx - 9, cy + 13, 18, mh, 3, ac); }
+// ---------- drawing helpers ----------
+void rot(float cx, float cy, float dx, float dy, float a, int &ox, int &oy) {
+  float s = sin(a), c = cos(a);
+  ox = (int)(cx + dx * c - dy * s);
+  oy = (int)(cy + dx * s + dy * c);
 }
 
-void renderFrame() {
-  uint16_t ac = themes[themeIdx];
-  if (expr != E_IDLE && millis() > exprUntil) expr = E_IDLE;
-  canvas.fillScreen(C_BG);
+void drawRobot(uint16_t ac) {
+  unsigned long now = millis();
+  if (now > nextBlink) { blinkEnd = now + 130; nextBlink = now + 2600 + (now % 1800); }
+  bool blink = now < blinkEnd && expr == E_IDLE && !flipping;
+  int cx = (int)rx, cy = (int)ry;
+
+  // body
+  canvas.fillCircle(cx, cy, RROB, C_PANEL);
+  canvas.drawCircle(cx, cy, RROB, ac);
+  canvas.drawCircle(cx, cy, RROB - 1, ac);
+
+  // antenna
+  int a1x, a1y, a2x, a2y;
+  rot(rx, ry, 0, -RROB, bodyAngle, a1x, a1y);
+  rot(rx, ry, 0, -RROB - 9, bodyAngle, a2x, a2y);
+  canvas.drawLine(a1x, a1y, a2x, a2y, C_DIM);
+  canvas.fillCircle(a2x, a2y, 4 + soundLvl / 25, ac);
+
+  // eyes
+  for (int s = -1; s <= 1; s += 2) {
+    int ex, ey; rot(rx, ry, s * 11, -4, bodyAngle, ex, ey);
+    if (expr == E_SLEEP || blink) {
+      int l1x, l1y, l2x, l2y;
+      rot(rx, ry, s * 11 - 6, -4, bodyAngle, l1x, l1y);
+      rot(rx, ry, s * 11 + 6, -4, bodyAngle, l2x, l2y);
+      canvas.drawLine(l1x, l1y, l2x, l2y, ac);
+    } else if (expr == E_ALERT) {
+      canvas.drawCircle(ex, ey, 7, 0xFFFF);
+      canvas.fillCircle(ex, ey, 3, 0xFFFF);
+    } else {
+      canvas.fillCircle(ex, ey, 6, 0xFFFF);
+      int px = flipping ? 0 : constrain((int)(ayv * 4), -3, 3);
+      int py = flipping ? 0 : constrain((int)(axv * 4), -3, 3);
+      canvas.fillCircle(ex + px, ey + py, 3, 0x0000);
+    }
+  }
+
+  // mouth
+  if (expr == E_HAPPY) {
+    int m1x, m1y, m2x, m2y, m3x, m3y;
+    rot(rx, ry, -9, 11, bodyAngle, m1x, m1y);
+    rot(rx, ry, 0, 17, bodyAngle, m2x, m2y);
+    rot(rx, ry, 9, 11, bodyAngle, m3x, m3y);
+    canvas.drawLine(m1x, m1y, m2x, m2y, ac);
+    canvas.drawLine(m2x, m2y, m3x, m3y, ac);
+  } else {
+    int mx, my; rot(rx, ry, 0, 13, bodyAngle, mx, my);
+    canvas.fillCircle(mx, my, 2 + soundLvl / 30, ac);
+  }
+}
+
+void moveTick() {
+  unsigned long now = millis();
+  if (nextFlip == 0) nextFlip = now + 7000;
+  rx += vx; ry += vy;
+  bool bounced = false;
+  if (rx < RROB + 2)        { rx = RROB + 2;        vx = -vx; bounced = true; }
+  if (rx > W - RROB - 2)    { rx = W - RROB - 2;    vx = -vx; bounced = true; }
+  if (ry < PLAY_TOP + RROB) { ry = PLAY_TOP + RROB; vy = -vy; bounced = true; }
+  if (ry > PLAY_BOT - RROB) { ry = PLAY_BOT - RROB; vy = -vy; bounced = true; }
+  if (bounced && !flipping && (now % 10 < 4)) { flipping = true; bodyAngle = 0; }
+  if (now > nextFlip && !flipping) { flipping = true; bodyAngle = 0; nextFlip = now + 7000 + (now % 5000); }
+  if (flipping) { bodyAngle += 0.38; if (bodyAngle >= TWO_PI) { bodyAngle = 0; flipping = false; } }
+  else { bodyAngle = sin(now / 400.0) * 0.08; }
+}
+
+// ---------- screens ----------
+void drawTopBar(uint16_t ac) {
   canvas.fillRect(0, 0, W, 16, 0x0841);
   canvas.setTextSize(1);
   canvas.setTextColor(ac); canvas.setCursor(3, 4); canvas.print(USE_AP ? "AP" : "WiFi");
   canvas.setTextColor(C_TEXT); canvas.setCursor(W - 30, 4); canvas.printf("%d%%", M5.Power.getBatteryLevel());
+}
 
-  if (capMode == CAP_TRAIN) {
-    canvas.setTextColor(0xF800); canvas.setTextSize(2);
-    canvas.setCursor(10, 70); canvas.print("REC G"); canvas.print(capG + 1);
-    canvas.setTextSize(1); canvas.setTextColor(C_DIM); canvas.setCursor(10, 100); canvas.print("move device now");
-    canvas.pushSprite(0, 0); return;
+void drawMenu(uint16_t ac) {
+  canvas.fillScreen(C_BG);
+  drawTopBar(ac);
+  canvas.setTextColor(ac); canvas.setTextSize(2);
+  canvas.setCursor(10, 24); canvas.print("MENU");
+  canvas.setTextSize(1);
+  for (int i = 0; i < MENU_N; i++) {
+    int y = 56 + i * 24;
+    if (i == menuSel) { canvas.fillRoundRect(6, y - 3, W - 12, 20, 5, 0x18E3); canvas.setTextColor(ac, 0x18E3); }
+    else canvas.setTextColor(C_TEXT, C_BG);
+    canvas.setCursor(16, y + 2); canvas.print(menuItems[i]);
   }
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.setCursor(6, H - 12); canvas.print("B:next  A:select");
+  canvas.pushSprite(0, 0);
+}
 
-  drawFace(W / 2, 70, ac);
+void drawScene(uint16_t ac) {
+  if (expr != E_IDLE && millis() > exprUntil) expr = E_IDLE;
+  moveTick();
+  canvas.fillScreen(C_BG);
+  drawTopBar(ac);
+  canvas.drawRect(0, PLAY_TOP, W, PLAY_BOT - PLAY_TOP, 0x18E3);
+  drawRobot(ac);
 
   if (millis() < msgUntil) {
     canvas.setTextColor(ac); canvas.setTextSize(1);
-    int mw = screenMsg.length() * 6; canvas.setCursor((W - mw) / 2, 120); canvas.print(screenMsg);
+    int mw = screenMsg.length() * 6; canvas.setCursor((W - mw) / 2, PLAY_BOT + 6); canvas.print(screenMsg);
   } else {
     canvas.setTextColor(ac); canvas.setTextSize(2);
-    int nw = devName.length() * 12; canvas.setCursor((W - nw) / 2, 116); canvas.print(devName);
+    int nw = devName.length() * 12; canvas.setCursor((W - nw) / 2, PLAY_BOT + 4); canvas.print(devName);
   }
 
   canvas.setTextColor(C_DIM); canvas.setTextSize(1);
-  canvas.setCursor(6, 150); canvas.print("SND");
-  canvas.drawRect(34, 150, W - 40, 8, C_DIM);
-  canvas.fillRect(34, 150, (W - 40) * soundLvl / 100, 8, ac);
-  canvas.setCursor(6, 166); canvas.print("Trained:");
-  for (int g = 0; g < GN; g++) canvas.fillCircle(60 + g * 14, 170, 4, gTrained[g] ? 0x2FEC : 0x2104);
-  canvas.setCursor(6, 190); canvas.print("MOT");
-  canvas.fillCircle(44, 194, 5, motion ? 0xF800 : 0x2104);
+  canvas.setCursor(6, 172); canvas.print("SND");
+  canvas.drawRect(34, 172, W - 40, 8, C_DIM);
+  canvas.fillRect(34, 172, (W - 40) * soundLvl / 100, 8, ac);
+  canvas.setCursor(6, 188); canvas.print("Trained:");
+  for (int g = 0; g < GN; g++) canvas.fillCircle(62 + g * 14, 192, 4, gTrained[g] ? 0x2FEC : 0x2104);
 
   canvas.setTextColor(C_DIM);
   canvas.setCursor(6, H - 24); canvas.print(ipStr);
-  canvas.setCursor(6, H - 12); canvas.print("A:theme  B:restart");
+  canvas.setCursor(6, H - 12); canvas.print("B:menu  A:pet");
   canvas.pushSprite(0, 0);
+}
+
+void renderFrame() {
+  uint16_t ac = themes[themeIdx];
+  if (menuOpen) drawMenu(ac);
+  else drawScene(ac);
 }
 
 // ---------- web ----------
@@ -323,7 +401,7 @@ void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
   M5.Display.setRotation(0);
-  M5.Display.setBrightness(120);
+  M5.Display.setBrightness(brightVal);
   W = M5.Display.width(); H = M5.Display.height();
   canvas.setColorDepth(16); canvas.createSprite(W, H);
   M5.Imu.begin();
@@ -349,14 +427,33 @@ void setup() {
 
 unsigned long lastSense = 0, lastFrame = 0;
 
+void menuActivate() {
+  switch (menuSel) {
+    case 0: themeIdx = (themeIdx + 1) % THEME_N; saveAll(); break;              // Theme
+    case 1: brightVal = (brightVal == 60) ? 120 : (brightVal == 120) ? 200 : 60;
+            M5.Display.setBrightness(brightVal); break;                          // Brightness
+    case 2: screenOn = false; M5.Display.setBrightness(0); menuOpen = false; break; // Screen Off
+    case 3: ESP.restart(); break;                                               // Restart
+    case 4: menuOpen = false; break;                                            // Close
+  }
+}
+
 void loop() {
   M5.update();
   server.handleClient();
 
-  if (M5.BtnA.wasClicked()) { themeIdx = (themeIdx + 1) % THEME_N; saveAll(); }
-  if (M5.BtnB.pressedFor(800)) ESP.restart();
+  // buttons
+  if (!screenOn) {
+    if (M5.BtnA.wasClicked() || M5.BtnB.wasClicked()) { screenOn = true; M5.Display.setBrightness(brightVal); }
+  } else if (menuOpen) {
+    if (M5.BtnB.wasClicked()) menuSel = (menuSel + 1) % MENU_N;
+    if (M5.BtnA.wasClicked()) menuActivate();
+  } else {
+    if (M5.BtnB.wasClicked()) { menuOpen = true; menuSel = 0; }
+    if (M5.BtnA.wasClicked()) { expr = E_HAPPY; exprUntil = millis() + 1500; }
+  }
 
-  // fast IMU tick 40ms (gesture capture + triggers)
+  // fast IMU tick (gestures + triggers)
   if (millis() - lastCapTick > 40) {
     lastCapTick = millis();
     M5.Imu.update();
@@ -367,15 +464,11 @@ void loop() {
     float dev = fabs(mag - lastMag);
     motion = (dev > 0.12);
     lastMag = mag;
-
-    if (capMode != CAP_NONE) {
-      capTick();
-    } else if (millis() > recogCooldown) {
-      // start gesture recognition on motion start, if any trained
+    if (capMode != CAP_NONE) capTick();
+    else if (millis() > recogCooldown) {
       bool anyG = gTrained[0] || gTrained[1] || gTrained[2];
       if (anyG && dev > 0.35) { capMode = CAP_RECOG; capIdx = 0; }
       else {
-        // non-gesture triggers
         if (dev > 0.9) fireTrigger(T_SHAKE);
         float roll = atan2(ayv, azv) * 57.3;
         if (roll > 55)  fireTrigger(T_TILTR);
@@ -384,14 +477,14 @@ void loop() {
     }
   }
 
-  // sound every ~350ms (+clap trigger)
+  // sound tick
   if (millis() - lastSense > 350) {
     lastSense = millis();
     soundLvl = sampleSound();
     if (soundLvl > 75) fireTrigger(T_CLAP);
   }
 
-  // render ~15fps
-  if (millis() - lastFrame > 65) { lastFrame = millis(); renderFrame(); }
+  // render
+  if (screenOn && millis() - lastFrame > 55) { lastFrame = millis(); renderFrame(); }
   delay(2);
 }
