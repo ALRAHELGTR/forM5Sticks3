@@ -1,0 +1,46 @@
+name: Build Firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Install libraries
+        run: |
+          arduino-cli lib install "M5Unified"
+          arduino-cli lib install "M5GFX"
+          arduino-cli lib install "IRremoteESP8266"
+
+      - name: Stage sketch
+        run: |
+          mkdir -p sketch/3DCRAFT_Tools_v2
+          cp "$(find . -name '3DCRAFT_Tools_v2.ino' | head -1)" sketch/3DCRAFT_Tools_v2/
+
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=8M,PartitionScheme=huge_app,CDCOnBoot=cdc" \
+            --export-binaries \
+            sketch/3DCRAFT_Tools_v2
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3DCRAFT_Tools_v2-bin
+          path: sketch/3DCRAFT_Tools_v2/build/**/*.bin
